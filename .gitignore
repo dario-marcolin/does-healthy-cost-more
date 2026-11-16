@@ -1,0 +1,20 @@
+# RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# renv: i pacchetti installati restano in locale
+renv/library/
+renv/staging/
+renv/local/
+
+# Dati: troppo pesanti per GitHub
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# File di sistema
+.DS_Store
+Thumbs.db
