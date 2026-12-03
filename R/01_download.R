@@ -20,14 +20,13 @@ library(arrow)
 library(DBI)
 library(duckdb)
 
-# ---- Settings ---------------------------------------------------------------
+# ---- Settings ---------------------------------------------------------------a
 
 FORCE_DOWNLOAD <- FALSE   # TRUE to download again even if the files exist
 
-URL_PRICES <- c(
-  "https://prices.openfoodfacts.org/data/prices.parquet",                                   # main source (daily)
-  "https://huggingface.co/datasets/openfoodfacts/open-prices/resolve/main/prices.parquet"  # fallback
-)
+# Official Open Prices export on Hugging Face (the old prices.openfoodfacts.org/data
+# link returns 404 as of November 2026)
+URL_PRICES <- "https://huggingface.co/datasets/openfoodfacts/open-prices/resolve/main/prices.parquet"
 URL_OFF <- "https://huggingface.co/datasets/openfoodfacts/product-database/resolve/main/food.parquet"
 
 PATH_PRICES     <- here("data", "raw", "prices.parquet")
@@ -102,6 +101,11 @@ download_with_log(URL_OFF, PATH_OFF, force = FORCE_DOWNLOAD)
 #     tagged as sold in France (otherwise we would lose matches because of a
 #     missing country tag).
 
+# On first use DuckDB asks (interactively) to create the folder ~/.duckdb.
+# When the script runs with Source the question gets the next line of code as
+# answer and fails, so we create the folder beforehand.
+dir.create(path.expand("~/.duckdb"), showWarnings = FALSE)
+
 con <- dbConnect(duckdb())
 dbExecute(con, "SET memory_limit = '4GB'")
 
@@ -124,7 +128,7 @@ select_cols <- intersect(wanted, available)
 
 # product_name is a list of {lang, text}: keep the main-language name
 name_expr <- if ("product_name" %in% available) {
-  "list_filter(product_name, x -> x.lang = 'main')[1].text AS product_name"
+  "list_filter(product_name, lambda x: x.lang = 'main')[1].text AS product_name"
 } else {
   "NULL AS product_name"
 }
@@ -140,7 +144,7 @@ nutrients <- c(energy_kcal_100g   = "energy-kcal",
                fiber_100g         = "fiber",
                salt_100g          = "salt")
 nutrient_exprs <- if ("nutriments" %in% available) {
-  sprintf("list_filter(nutriments, x -> x.name = '%s')[1]['100g'] AS %s",
+  sprintf("list_filter(nutriments, lambda x: x.name = '%s')[1]['100g'] AS %s",
           nutrients, names(nutrients))
 } else character(0)
 
@@ -167,33 +171,47 @@ dbExecute(con, query)
 
 # ---- 4. First feasibility check ---------------------------------------------
 # Quick counts to see whether the project is viable (go/no-go thresholds in
-# section 6 of the roadmap). Open Prices has no country column, so here we
-# count all euro prices; the France-only filter and the check on usable
-# quantities are done during cleaning (02 to 04).
+# section 6 of the roadmap). France = shop country code "FR" and price in
+# euros. Usable quantities and categories are checked during cleaning.
 
 check <- dbGetQuery(con, sprintf("
   WITH p AS (
-    SELECT CAST(product_code AS VARCHAR) AS code, currency, location_osm_id
+    SELECT NULLIF(TRIM(CAST(product_code AS VARCHAR)), '') AS code, currency, location_osm_id,
+           location_osm_address_country_code AS country
     FROM read_parquet('%s')
   ),
-  o AS (SELECT code, nutriscore_grade, nova_group FROM read_parquet('%s'))
+  o AS (
+    SELECT code, nutriscore_grade, nova_group, energy_kcal_100g, proteins_100g,
+           TRY_CAST(product_quantity AS DOUBLE) AS qty
+    FROM read_parquet('%s')
+  ),
+  fr AS (SELECT * FROM p WHERE country = 'FR' AND currency = 'EUR')
   SELECT
-    COUNT(*)                                                    AS prices_total,
-    COUNT(*) FILTER (WHERE p.currency = 'EUR')                  AS prices_eur,
-    COUNT(*) FILTER (WHERE p.currency = 'EUR' AND p.code IS NOT NULL) AS prices_eur_with_barcode,
-    COUNT(o.code) FILTER (WHERE p.currency = 'EUR')             AS prices_eur_matched,
-    COUNT(o.code) FILTER (WHERE p.currency = 'EUR'
-      AND o.nutriscore_grade IN ('a', 'b', 'c', 'd', 'e'))      AS matched_with_nutriscore,
-    COUNT(o.code) FILTER (WHERE p.currency = 'EUR'
-      AND o.nova_group IS NOT NULL)                             AS matched_with_nova,
-    COUNT(DISTINCT p.location_osm_id) FILTER (WHERE p.currency = 'EUR') AS shops_eur
-  FROM p LEFT JOIN o USING (code)",
+    (SELECT COUNT(*) FROM p)                                    AS prices_total,
+    COUNT(*)                                                    AS prices_france,
+    COUNT(fr.code)                                              AS prices_france_with_barcode,
+    COUNT(o.code)                                               AS prices_france_matched,
+    COUNT(o.code) FILTER (WHERE o.nutriscore_grade IN ('a', 'b', 'c', 'd', 'e')) AS matched_with_nutriscore,
+    COUNT(o.code) FILTER (WHERE o.nova_group IS NOT NULL)       AS matched_with_nova,
+    COUNT(o.code) FILTER (WHERE o.qty > 0)                      AS matched_with_quantity,
+    COUNT(o.code) FILTER (WHERE o.energy_kcal_100g IS NOT NULL) AS matched_with_energy,
+    COUNT(o.code) FILTER (WHERE o.proteins_100g IS NOT NULL)    AS matched_with_protein,
+    COUNT(o.code) FILTER (WHERE o.nutriscore_grade IN ('a', 'b', 'c', 'd', 'e')
+                            AND o.nova_group IS NOT NULL AND o.qty > 0
+                            AND o.energy_kcal_100g IS NOT NULL
+                            AND o.proteins_100g IS NOT NULL)    AS matched_all_usable,
+    COUNT(DISTINCT o.code)                                      AS distinct_products_matched,
+    COUNT(DISTINCT fr.location_osm_id)                          AS shops_france
+  FROM fr LEFT JOIN o USING (code)",
   PATH_PRICES, PATH_OFF_FRANCE
 ))
 
 dbDisconnect(con, shutdown = TRUE)
 
-message("\nFirst feasibility check (euro prices, all euro countries for now):")
+check$match_rate_pct <- round(100 * check$prices_france_matched /
+                                 check$prices_france_with_barcode, 1)
+
+message("\nFirst feasibility check (prices in France, in euros):")
 print(t(check))
 
 message("\nOpen Food Facts extract: ",
