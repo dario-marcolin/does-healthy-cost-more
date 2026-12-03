@@ -1,21 +1,3 @@
----
-tags:
-  - uni/doubledegreeAixMarseille/project
-Deadline: 2027-01-31
-Deliverable: Recorded oral presentation
-Group: true
-Status:
-  - 🟡IN PROGRESS
-Next Step: Check dataset e cleaning
-Team: Hamza, Dario
----
-#uni/doubledegreeAixMarseille/UseDataScienceLimitsChallenges 
-
-> [!question] Da chiarire
-> - [ ] Che linguaggio di programmazione posso usare? Esclusivamente R?
-
-#uni/doubledegreeAixMarseille/UseDataScienceLimitsChallenges 
-
 ## 1. Project at a glance
 
 We test whether healthier food products cost more in France, and show that the answer depends on how price is measured. The project is due on **31 January 2027 at 23:59** and is built entirely in **R**.
