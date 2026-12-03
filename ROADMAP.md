@@ -154,8 +154,8 @@ The goal is one analysis-ready table with one row per observed price, plus a **d
 4. [x] **Harmonise the price unit.** Open Prices records whether a price refers to one unit (one pack) or to a kilogram (`price_per`). Convert everything to a price per pack using the product quantity, before computing any metric.
 5. [x] **Separate discounted and full prices.** Promotions distort price comparisons; we keep full prices for the main model and use discounted ones only in a robustness check.
 6. [x] **Flag aberrant values.** Prices of zero, negative prices, or a price per kg far outside its category (for example below the 1st or above the 99th percentile within the category) are inspected by hand before being dropped.
-7. **Classify shops.** From the OpenStreetMap shop information, derive the chain and the shop type: hard discount, supermarket, hypermarket, organic shop, convenience store.
-8. **Keep the date.** Create a year-month variable: prices span several years of strong food inflation, and the models control for it (section 9).
+7. [x] **Classify shops.** From the OpenStreetMap shop information, derive the chain and the shop type: hard discount, supermarket, hypermarket, organic shop, convenience store.
+8. [x] **Keep the date.** Create a year-month variable: prices span several years of strong food inflation, and the models control for it (section 9).
 
 **B. Cleaning the product sheets (Open Food Facts)**
 
