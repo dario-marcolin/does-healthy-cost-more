@@ -1,21 +1,3 @@
----
-tags:
-  - uni/doubledegreeAixMarseille/project
-Deadline: 2027-01-31
-Deliverable: Recorded oral presentation
-Group: true
-Status:
-  - 🟡IN PROGRESS
-Next Step: Check dataset e cleaning
-Team: Hamza, Dario
----
-#uni/doubledegreeAixMarseille/UseDataScienceLimitsChallenges 
-
-> [!question] Da chiarire
-> - [ ] Che linguaggio di programmazione posso usare? Esclusivamente R?
-
-#uni/doubledegreeAixMarseille/UseDataScienceLimitsChallenges 
-
 ## 1. Project at a glance
 
 We test whether healthier food products cost more in France, and show that the answer depends on how price is measured. The project is due on **31 January 2027 at 23:59** and is built entirely in **R**.
@@ -166,12 +148,12 @@ The goal is one analysis-ready table with one row per observed price, plus a **d
 
 **A. Cleaning the prices (Open Prices)**
 
-1. **Keep France and euros only.** Filter on the shop's country and on currency.
-2. **Drop prices without a barcode**, and count them by type, since this removes most fresh produce.
-3. **Remove duplicates.** Same barcode, same shop, same date and same price usually means the same receipt was entered twice.
-4. **Harmonise the price unit.** Open Prices records whether a price refers to one unit (one pack) or to a kilogram (`price_per`). Convert everything to a price per pack using the product quantity, before computing any metric.
-5. **Separate discounted and full prices.** Promotions distort price comparisons; we keep full prices for the main model and use discounted ones only in a robustness check.
-6. **Flag aberrant values.** Prices of zero, negative prices, or a price per kg far outside its category (for example below the 1st or above the 99th percentile within the category) are inspected by hand before being dropped.
+1. [x] **Keep France and euros only.** Filter on the shop's country and on currency.
+2. [x] **Drop prices without a barcode**, and count them by type, since this removes most fresh produce.
+3. [x] **Remove duplicates.** Same barcode, same shop, same date and same price usually means the same receipt was entered twice.
+4. [x] **Harmonise the price unit.** Open Prices records whether a price refers to one unit (one pack) or to a kilogram (`price_per`). Convert everything to a price per pack using the product quantity, before computing any metric.
+5. [x] **Separate discounted and full prices.** Promotions distort price comparisons; we keep full prices for the main model and use discounted ones only in a robustness check.
+6. [x] **Flag aberrant values.** Prices of zero, negative prices, or a price per kg far outside its category (for example below the 1st or above the 99th percentile within the category) are inspected by hand before being dropped.
 7. **Classify shops.** From the OpenStreetMap shop information, derive the chain and the shop type: hard discount, supermarket, hypermarket, organic shop, convenience store.
 8. **Keep the date.** Create a year-month variable: prices span several years of strong food inflation, and the models control for it (section 9).
 
