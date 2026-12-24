@@ -1,0 +1,4 @@
+"stage","prices","prices_matched","matched_pct","products_matched","prices_complete","products_complete"
+"0. Original barcodes",183284,82855,45.2,43029,46685,20947
+"1. Normalised barcodes",183284,82854,45.2,43028,46684,20946
+"2. Normalised barcodes and CSV export",183284,171583,93.6,64210,123363,37535

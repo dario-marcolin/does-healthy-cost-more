@@ -1,3 +1,4 @@
 "file","url","downloaded_at","size_mb"
 "prices.parquet","https://huggingface.co/datasets/openfoodfacts/open-prices/resolve/main/prices.parquet","2026-11-19 08:37:45 CET",82.3
 "food.parquet","https://huggingface.co/datasets/openfoodfacts/product-database/resolve/main/food.parquet","2026-11-19 08:44:28 CET",7687.7
+"off_products.csv.gz","https://static.openfoodfacts.org/data/en.openfoodfacts.org.products.csv.gz","2026-12-24 15:47:43 CET",1577.4

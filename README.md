@@ -6,7 +6,7 @@ Real shop prices from **Open Prices** are joined to product sheets from **Open F
 
 Final project for the course *Use of Data Science: Challenges and Limits*, Aix-Marseille Université (2026/2027).
 
-**Authors:** Dario Marcolin, Hamza
+**Authors:** Dario Marcolin, Hamza Boukhatem
 
 ---
 
@@ -72,6 +72,7 @@ Run the scripts in `R/` **in numerical order**. Each script reads the output of 
 | `00_functions.R` | | Helper functions used by the other scripts |
 | `01_download.R` | 0 | Downloads Open Prices and Open Food Facts |
 | `02_clean_prices.R` | 1A | Cleans the prices |
+| `02b_recover_products.R` | 1B | Recovers products missing from the first Open Food Facts export |
 | `03_clean_products.R` | 1B | Cleans the product sheets |
 | `04_merge.R` | 1C, 1D | Joins prices and products, builds the outcomes, handles missing data |
 | `05_eda.R` | 2 | Univariate and bivariate analysis |

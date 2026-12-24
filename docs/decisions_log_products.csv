@@ -1,0 +1,8 @@
+"step","rule","rows_before","rows_after","rows_removed","possible_bias"
+"0","Keep only the product sheets with a price in Open Prices",1327441,129386,1198055,"None: products without a price cannot be analysed."
+"1","Drop sheets without a barcode; keep the most complete sheet per barcode",129386,129385,1,"None expected: very few barcodes are repeated."
+"2","Quantity in g or ml from product_quantity, else parsed from the text. Still missing: 34287; quantity without a unit: 1388",129385,129385,0,"Unreadable quantities may be more frequent for small brands and multipacks."
+"3","Implausible nutrients set to missing. Sheets with saturated fat > fat: 156; sugars > carbohydrates: 240; macronutrients > 105 g: 59; inconsistent energy: 1860",129385,129385,0,"Low. The energy rule can reject correct values for products rich in polyols."
+"4","Recode Nutri-Score, NOVA and claims. Missing Nutri-Score: 41733; missing NOVA: 40163",129385,129385,0,"Moderate. A claim absent from the sheet is coded FALSE, so claims are under-counted."
+"5","Category = first match in our own ordered list of 50 categories, from the Open Food Facts tags. No tags: 20718; tags but no match (other): 11557",129385,129385,0,"Moderate. The list and its order are our choice, and the tags are filled in by volunteers. Non-food products are flagged here and dropped in 04_merge.R."
+"6","Flag private labels from a list of 120 retailer brands, after writing brand names in one format. Private label: 23069; no brand: 9729",129385,129385,0,"Low to moderate. Small retailer brands absent from the list are counted as national brands."

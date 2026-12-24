@@ -1,6 +1,6 @@
 ---
 title: "Phase 1B: cleaning the product sheets (Open Food Facts)"
-author: "Dario Marcolin, Hamza"
+author: "Dario Marcolin, Hamza Boukhatem"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -15,7 +15,7 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 
 This notebook is the **source** of `R/03_clean_products.R`. Cleaning logic goes in normal chunks; chunks used only to look at the data are marked `purl = FALSE`. Never edit the script by hand: regenerate it with the chunk in the appendix.
 
-**Input:** `data/processed/off_france.parquet`
+**Input:** `data/processed/off_complete.parquet` (built by `02b_recover_products.R`)
 **Output:** `data/processed/products_clean.parquet`, `docs/decisions_log_products.csv`
 
 **Out of scope here (done in `04_merge.R`):** dropping products with missing values and recomputing missing Nutri-Scores. Wrong values are set to missing, not dropped.
@@ -27,12 +27,27 @@ library(here)
 library(arrow)
 library(dplyr)
 library(stringr)
+library(stringi)
 ```
 
 # 1. Load the product sheets
 
+**Rule:** load only the products that have a price in Open Prices (any country, any date).
+
+**Why:** the file holds 1.3 million products and most have no price, so they can never enter the analysis. Loading them all takes about 8 GB of memory. The filter is applied while reading, and recorded as step 0 of the log.
+
 ```{r load}
-products_raw <- read_parquet(here("data", "processed", "off_france.parquet"))
+source(here("R", "00_functions.R"))
+
+prices_codes <- read_parquet(here("data", "raw", "prices.parquet"), col_select = "product_code")
+prices_codes <- unique(normalise_barcode(prices_codes$product_code))
+prices_codes <- prices_codes[!is.na(prices_codes)]
+
+products_file <- open_dataset(here("data", "processed", "off_complete.parquet"))
+
+products_raw <- products_file %>%
+  filter(code %in% prices_codes) %>%
+  collect()
 ```
 
 ```{r load-check, purl = FALSE}
@@ -66,6 +81,11 @@ log_step <- function(before, after, step_id, rule, bias = NA_character_) {
     bind_rows(new_row)
   invisible(after)
 }
+
+log_step(products_file, products_raw,
+         step_id = "0",
+         rule    = "Keep only the product sheets with a price in Open Prices",
+         bias    = "None: products without a price cannot be analysed.")
 ```
 
 # 3. Step 1: one sheet per barcode
@@ -93,6 +113,8 @@ log_step(products_raw, products_unique,
 
 **Rule:** use `product_quantity` (already computed by Open Food Facts); when missing, read the text in `quantity` ("500 g", "0,5 kg", "6 x 125 g", "33 cl"). Other formats, and values of 0 or above 30 kg / 30 L, are missing.
 
+**Unit:** products recovered from the CSV export have no `product_quantity_unit`. The unit is then the first one written after a number in the text, so "400 g (4 x 100 g)" gives grams.
+
 ```{r step2-check, purl = FALSE}
 products_unique %>%
   filter(is.na(product_quantity), !is.na(quantity)) %>%
@@ -101,10 +123,18 @@ products_unique %>%
 ```
 
 ```{r step2-quantity}
-# The whole text must match, so unusual formats stay missing instead of being guessed
-pattern <- "^(?:(\\d+)\\s*[x×*]\\s*)?(\\d+(?:[.,]\\d+)?)\\s*(kg|g|ml|cl|l)(?:\\s*e)?$"
+# The whole text must match, so unusual formats stay missing instead of being guessed.
+# [0-9] and not \\d: \\d also accepts digits of other alphabets, which R cannot convert
+pattern <- "^(?:([0-9]+)\\s*[x×*]\\s*)?([0-9]+(?:[.,][0-9]+)?)\\s*(kg|g|ml|cl|l)(?:\\s*e)?$"
 
-parts <- str_match(str_squish(str_to_lower(products_unique$quantity)), pattern)
+qty_clean <- str_squish(str_to_lower(products_unique$quantity))
+parts     <- str_match(qty_clean, pattern)
+
+# Unit only: first unit written after a number, anywhere in the text
+unit_text <- str_match(
+  qty_clean,
+  "[0-9]\\s*(kg|grammes?|grams?|gr|g|ml|cl|litres?|liters?|l)(?![a-zà-ÿ])"
+)[, 2]
 
 to_base <- c(g = 1, kg = 1000, ml = 1, cl = 10, l = 1000)
 
@@ -119,8 +149,8 @@ products_qty <- products_unique %>%
     qty_unit = case_when(
       is.na(qty) ~ NA_character_,
       product_quantity_unit %in% c("g", "ml") ~ product_quantity_unit,
-      parts[, 4] %in% c("g", "kg") ~ "g",
-      parts[, 4] %in% c("ml", "cl", "l") ~ "ml"
+      str_detect(unit_text, "^(kg|g)") ~ "g",
+      str_detect(unit_text, "^(ml|cl|l)") ~ "ml"
     )
   ) %>%
   select(-qty_text, -qty_off)
@@ -128,8 +158,16 @@ products_qty <- products_unique %>%
 log_step(products_unique, products_qty,
          step_id = "2",
          rule    = paste0("Quantity in g or ml from product_quantity, else parsed from the text. Still missing: ",
-                          sum(is.na(products_qty$qty))),
+                          sum(is.na(products_qty$qty)), "; quantity without a unit: ",
+                          sum(!is.na(products_qty$qty) & is.na(products_qty$qty_unit))),
          bias    = "Unreadable quantities may be more frequent for small brands and multipacks.")
+```
+
+```{r step2-result, purl = FALSE}
+products_qty %>%
+  group_by(off_source) %>%
+  summarise(products = n(), with_quantity = sum(!is.na(qty)),
+            quantity_without_unit = sum(!is.na(qty) & is.na(qty_unit)))
 ```
 
 # 5. Step 3: implausible nutrients
@@ -177,11 +215,31 @@ products_nutr <- products_nutr %>%
 
 **Rule:** Nutri-Score as an ordered factor A to E, NOVA as a factor 1 to 4, anything else is missing. Claims become TRUE/FALSE from `labels_tags`.
 
-**To check:** which Nutri-Score version (2021 or 2023 rules) the export holds, and the exact label tags (chunk below).
+**Light:** products carrying a label for low, reduced or no fat or sugar. "No added sugar" is a separate claim.
+
+**Nutri-Score version:** the data have no column for it, so we infer it from solid foods with a score of 0: grade A under the 2023 rules, grade B under the old ones. Fats, nuts and seeds have their own thresholds in the 2023 rules, where a score of 0 gives B. Only a B outside this group suggests the old rules.
 
 ```{r step4-check, purl = FALSE}
 products_nutr %>% count(nutriscore_grade)
 sort(table(unlist(products_nutr$labels_tags)), decreasing = TRUE)[1:80]
+```
+
+```{r step4-nutriscore-version, purl = FALSE}
+has_category <- function(sheets, tags) {
+  vapply(sheets$categories_tags, function(x) any(tags %in% x), logical(1))
+}
+
+score_zero <- products_nutr %>%
+  filter(nutriscore_score == 0, nutriscore_grade %in% c("a", "b"))
+
+score_zero %>%
+  mutate(drink   = has_category(score_zero, "en:beverages"),
+         fat_nut = has_category(score_zero, c("en:fats", "en:nuts", "en:nuts-and-their-products",
+                                              "en:seeds", "en:spreads"))) %>%
+  filter(!drink) %>%
+  count(fat_nut, nutriscore_grade) %>%
+  group_by(fat_nut) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
 ```
 
 ```{r step4-recode}
@@ -196,7 +254,8 @@ products_coded <- products_nutr %>%
     claim_organic      = has_label(c("en:organic", "en:eu-organic", "fr:ab-agriculture-biologique")),
     claim_high_protein = has_label(c("en:high-proteins", "en:high-protein")),
     claim_no_added_sugar = has_label(c("en:no-added-sugar", "en:no-added-sugars")),
-    claim_light        = has_label(c("en:light", "fr:allege"))
+    claim_light        = has_label(c("en:low-fat", "en:reduced-fat", "en:no-fat", "en:low-or-no-fat",
+                                       "en:low-sugar", "en:reduced-sugar", "en:no-sugar"))
   )
 
 log_step(products_nutr, products_coded,
@@ -208,50 +267,199 @@ log_step(products_nutr, products_coded,
 
 # 7. Step 5: category
 
-**Rule:** keep the second tag of `categories_tags`, which goes from broad to specific.
+**Rule:** each product gets the first category of our own list that appears anywhere in its `categories_tags`. Products with tags but no match are "other"; products without tags are missing.
 
-**To check:** that these groups are comparable and large enough.
+**Why not a fixed level of the Open Food Facts tree:** the list of tags mixes several branches, so the same position does not mean the same kind of category. The second level puts baguettes, canned vegetables and peanut butter together; the third puts yoghurts with cheeses, and rice under "seeds".
+
+**The order matters:** specific categories come before broad ones. For example, a pizza is also tagged as a meal, and a cheese as a fermented milk product. The list is our choice: check it with the chunks below.
 
 ```{r step5-category}
+category_rules <- list(
+  non_food            = c("non-food-products", "open-beauty-facts", "incorrect-product-type",
+                          "home-garden", "household-supplies"),
+  supplements         = "dietary-supplements",
+  baby_food           = c("baby-foods", "baby-milks"),
+  alcohol             = "alcoholic-beverages",
+  # Drinks
+  plant_milk          = c("plant-based-milk-alternatives", "nut-based-drinks", "cereal-based-drinks"),
+  juices              = "juices-and-nectars",
+  syrups              = "syrups",
+  water               = "waters",
+  soft_drinks         = c("sodas", "soft-drinks", "carbonated-drinks", "energy-drinks", "iced-teas",
+                          "sweetened-beverages", "artificially-sweetened-beverages"),
+  coffee_tea          = c("coffees", "teas", "herbal-teas", "hot-beverages"),
+  # Prepared food
+  pizzas_quiches      = "pizzas-pies-and-quiches",
+  sandwiches          = "sandwiches",
+  soups               = "soups",
+  meat_alternatives   = "meat-alternatives",
+  ready_meals         = "meals",
+  # Dairy and eggs
+  ice_cream           = c("ice-creams-and-sorbets", "frozen-desserts"),
+  cheese              = "cheeses",
+  yogurt              = c("yogurts", "fermented-dairy-desserts", "fromages-blancs-petit-suisses-and-skyr",
+                          "non-dairy-yogurts"),
+  dairy_desserts      = c("dairy-desserts", "creamy-puddings", "non-dairy-desserts"),
+  cream_butter        = c("creams", "plant-based-creams", "butters", "dairy-spreads", "milkfat"),
+  milk                = "milks",
+  eggs                = "eggs",
+  # Sweet food
+  breakfast_cereals   = "breakfast-cereals",
+  cereal_bars         = "cereal-bars",
+  chocolate_spreads   = c("chocolate-spreads", "hazelnut-spreads"),
+  nut_butters         = c("nut-butters", "legume-butters", "oilseed-purees"),
+  jams                = c("jams", "fruit-preserves"),
+  honey               = "honeys",
+  pastries_cakes      = c("viennoiseries", "sweet-pastries-and-pies", "cakes", "pastries"),
+  biscuits            = "biscuits",
+  chocolate           = c("chocolates", "chocolate-candies"),
+  candy               = "confectioneries",
+  compotes            = "compotes",
+  sugar               = c("sugars", "sweeteners"),
+  # Savoury food
+  salty_snacks        = c("crisps", "salty-snacks", "crackers-appetizers"),
+  bread               = c("breads", "toasts"),
+  nuts_dried_fruit    = c("nuts", "dried-fruits"),
+  fish_seafood        = "seafood",
+  cured_meats         = c("prepared-meats", "foies-gras"),
+  meat                = c("meats", "meat-preparations"),
+  herbs_spices        = c("herbs-and-spices", "spices", "salts", "broths"),
+  sauces_condiments   = c("sauces", "condiments", "vinegars", "dips", "salted-spreads"),
+  oils_fats           = "fats",
+  pasta               = c("pastas", "noodles"),
+  rice                = "rices",
+  flour_grains        = c("flours", "cereal-flours", "cereal-semolinas", "cereal-grains", "raw-doughs"),
+  legumes             = "legumes",
+  potatoes            = "potatoes-and-their-products",
+  vegetables          = c("vegetables-based-foods", "olives", "mushrooms"),
+  fruit               = "fruits"
+)
+
+rule_tag  <- paste0("en:", unlist(category_rules, use.names = FALSE))
+rule_rank <- rep(seq_along(category_rules), lengths(category_rules))
+
+# One row per product and tag; the lowest rank is the first rule that matches
+tag_rank   <- rule_rank[match(unlist(products_coded$categories_tags), rule_tag)]
+tag_row    <- rep(seq_len(nrow(products_coded)), lengths(products_coded$categories_tags))
+matches    <- order(tag_row, tag_rank, na.last = NA)
+first_rule <- matches[!duplicated(tag_row[matches])]
+
+category <- rep(NA_character_, nrow(products_coded))
+category[lengths(products_coded$categories_tags) > 0] <- "other"
+category[tag_row[first_rule]] <- names(category_rules)[tag_rank[first_rule]]
+
 products_cat <- products_coded %>%
-  mutate(category = vapply(categories_tags, function(x) as.character(x)[2], character(1)))
+  mutate(category = category)
 
 log_step(products_coded, products_cat,
          step_id = "5",
-         rule    = paste0("Category = second level of the category tree. Missing: ", sum(is.na(products_cat$category))),
-         bias    = "Moderate. The tree is filled in by volunteers, so levels are not fully consistent.")
+         rule    = paste0("Category = first match in our own ordered list of ", length(category_rules),
+                          " categories, from the Open Food Facts tags. No tags: ",
+                          sum(is.na(products_cat$category)), "; tags but no match (other): ",
+                          sum(products_cat$category == "other", na.rm = TRUE)),
+         bias    = "Moderate. The list and its order are our choice, and the tags are filled in by volunteers. Non-food products are flagged here and dropped in 04_merge.R.")
 ```
 
+The checks keep only products with a price in `prices_clean.parquet`, the ones used in the analysis.
+
 ```{r step5-check, purl = FALSE}
-products_cat %>% count(category, sort = TRUE) %>% head(50)
+priced_codes <- read_parquet(here("data", "processed", "prices_clean.parquet"),
+                             col_select = "product_code")$product_code
+priced <- products_cat %>% filter(code %in% normalise_barcode(priced_codes))
+
+# Each category should have at least 100 products
+priced %>% count(category, sort = TRUE) %>% print(n = 60)
+```
+
+```{r step5-examples, purl = FALSE}
+# Five products per category, to spot mistakes
+set.seed(1)
+priced %>%
+  filter(!is.na(product_name), !is.na(category)) %>%
+  group_by(category) %>%
+  slice_sample(n = 5) %>%
+  summarise(examples = paste(product_name, collapse = " | ")) %>%
+  print(n = 60)
+
+# Most frequent tags among products in "other"
+sort(table(unlist(priced$categories_tags[priced$category %in% "other"])), decreasing = TRUE)[1:30]
 ```
 
 # 8. Step 6: private labels
 
-**Rule:** `private_label` is TRUE when a brand tag is in a hand-made list of French retailer brands.
+**Rule:** `private_label` is TRUE when a brand is in our list of French retailer brands. Brand names are first written in one format (lower case, no accents, hyphens), because the same brand appears as "Carrefour", "carrefour" or "CARREFOUR".
 
-```{r step6-check, purl = FALSE}
-sort(table(unlist(products_cat$brands_tags)), decreasing = TRUE)[1:100]
-```
+**How the list was built:** retailer names, plus the frequent brands sold almost only in one chain (more than 90% of their prices). Each one was then judged by hand. Example: 100% of the prices of Notre Jardin come from E.Leclerc.
 
 ```{r step6-private-label}
 retailer_brands <- c(
-  "carrefour", "carrefour-bio", "marque-repere", "eco", "bio-village", "u", "u-bio",
-  "auchan", "auchan-bio", "leader-price", "casino", "monoprix", "monoprix-bio", "franprix",
-  "paturages", "chabrior", "monique-ranou", "top-budget", "milbona", "freeway", "picard"
+  # Carrefour
+  "carrefour", "carrefour-bio", "carrefour-france", "groupe-carrefour", "carrefour-classic",
+  "carrefour-extra", "carrefour-sensation", "carrefour-discount", "carrefour-original",
+  "carrefour-selection", "carrefour-le-marche", "cmi-carrefour-marchandises-internationales",
+  "reflets-de-france", "simpl", "produits-blancs",
+  # E.Leclerc ("co" is what remains of "€co+")
+  "leclerc", "e-leclerc", "scamark-filiale-e-leclerc", "marque-repere", "eco", "eco-plus", "co",
+  "bio-village", "nos-regions-ont-du-talent", "notre-jardin", "les-croises", "delisse",
+  "p-tit-deli", "turini", "cote-table", "rustica", "tokapi", "epi-d-or", "tradilege",
+  "saint-azay", "peche-ocean", "douceur-du-verger", "tables-du-monde", "jafaden", "ferial",
+  "menu-fraicheur", "trium", "plantation", "tablette-d-or", "equador", "pom-lisse",
+  "cote-snack", "ronde-des-mers", "nat-vie", "comptoir-du-grain", "tablier-blanc", "eskiss",
+  # Système U
+  "u", "u-bio", "u-saveurs", "u-de-nos-regions", "prix-mini",
+  # Intermarché and Netto
+  "intermarche", "les-mousquetaires", "selection-des-mousquetaires", "selection-intermarche",
+  "netto", "saint-eloi", "chabrior", "paturages", "monique-ranou", "bouton-d-or", "paquito",
+  "ivoria", "adelie", "top-budget", "itineraire-des-saveurs", "itineraire-de-nos-regions",
+  "fiorini", "odyssee", "cigalou", "regain", "les-creations", "planteur-des-tropiques", "volae",
+  # Auchan
+  "auchan", "auchan-bio", "auchan-gourmet", "auchan-production", "groupe-auchan", "pouce",
+  # Casino group, Monoprix, Franprix, Leader Price
+  "casino", "casino-bio", "monoprix", "monoprix-bio", "monoprix-gourmet", "franprix", "leader-price",
+  # Lidl and Aldi
+  "lidl", "milbona", "freeway", "alesto", "freshona", "sondey", "toque-du-chef", "favorina",
+  "saveurs-de-nos-regions", "maribel", "crownfield", "kania", "envia", "saladinettes",
+  "italiamo", "maitre-jean-pierre", "fin-carre", "chene-d-argent", "snack-day", "vemondo",
+  "aldi", "milsani",
+  # Independent grocers, frozen food and organic chains
+  "belle-france", "picard", "biocoop", "naturalia", "la-vie-claire"
 )
 
+# "xx:Côté Table" -> "cote-table"
+clean_brand <- function(x) {
+  x <- str_remove(x, "^[a-z]{2}:")
+  x <- str_to_lower(stri_trans_general(str_remove_all(x, "€"), "Latin-ASCII"))
+  str_remove_all(str_replace_all(x, "[^a-z0-9]+", "-"), "^-|-$")
+}
+
+brand_row   <- rep(seq_len(nrow(products_cat)), lengths(products_cat$brands_tags))
+brand_clean <- clean_brand(unlist(products_cat$brands_tags))
+
+private_label <- rep(NA, nrow(products_cat))
+private_label[lengths(products_cat$brands_tags) > 0] <- FALSE
+private_label[brand_row[brand_clean %in% retailer_brands]] <- TRUE
+
 products_pl <- products_cat %>%
-  mutate(private_label = vapply(brands_tags, function(x) {
-    if (length(x) == 0) return(NA)
-    any(str_remove(x, "^[a-z]{2}:") %in% retailer_brands)
-  }, logical(1)))
+  mutate(private_label = private_label)
 
 log_step(products_cat, products_pl,
          step_id = "6",
-         rule    = paste0("Flag private labels from a list of retailer brands. Private label: ",
+         rule    = paste0("Flag private labels from a list of ", length(retailer_brands),
+                          " retailer brands, after writing brand names in one format. Private label: ",
                           sum(products_pl$private_label, na.rm = TRUE), "; no brand: ", sum(is.na(products_pl$private_label))),
-         bias    = "Retailer brands absent from the list are counted as national brands. TO DO: check the most frequent brands.")
+         bias    = "Low to moderate. Small retailer brands absent from the list are counted as national brands.")
+```
+
+```{r step6-check, purl = FALSE}
+# Share of private labels among products with a price
+products_pl %>%
+  filter(code %in% priced$code) %>%
+  count(private_label)
+
+# Most frequent brands NOT in the list: is a retailer brand missing?
+brands_left <- brand_clean[products_cat$code[brand_row] %in% priced$code &
+                             !brand_clean %in% retailer_brands]
+sort(table(brands_left), decreasing = TRUE)[1:100]
 ```
 
 # 9. Save the results
