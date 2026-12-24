@@ -1,0 +1,281 @@
+---
+title: "Phase 1C: merging prices and products"
+author: "Dario Marcolin, Hamza"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include = FALSE, purl = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This notebook is the **source** of `R/04_merge.R`. Chunks used only to look at the data are marked `purl = FALSE`. Never edit the script by hand: regenerate it with the chunk in the appendix.
+
+**Input:** `data/processed/prices_clean.parquet`, `data/processed/products_clean.parquet`
+**Output:**
+
+- `data/processed/merged_prices.parquet`: one row per price
+- `data/processed/merged_cells.parquet`: one row per product, shop and month (main analysis)
+- `docs/decisions_log_merge.csv`
+
+**Not done here:** missing values are kept. They are described and treated in Phase 1D, starting from these files.
+
+# 0. Packages and data
+
+```{r packages}
+library(here)
+library(arrow)
+library(dplyr)
+
+source(here("R", "00_functions.R"))
+```
+
+```{r load}
+prices   <- read_parquet(here("data", "processed", "prices_clean.parquet"))
+products <- read_parquet(here("data", "processed", "products_clean.parquet"))
+```
+
+```{r log-helper}
+decisions <- tibble(
+  step          = character(),
+  rule          = character(),
+  rows_before   = integer(),
+  rows_after    = integer(),
+  rows_removed  = integer(),
+  possible_bias = character()
+)
+
+log_step <- function(before, after, step_id, rule, bias = NA_character_) {
+  new_row <- tibble(
+    step          = step_id,
+    rule          = rule,
+    rows_before   = nrow(before),
+    rows_after    = nrow(after),
+    rows_removed  = nrow(before) - nrow(after),
+    possible_bias = bias
+  )
+  decisions <<- decisions |>
+    filter(step != step_id) |>
+    bind_rows(new_row)
+  invisible(after)
+}
+```
+
+# 1. Join prices and products by barcode
+
+**Rule:** the barcode of the prices is written in the same format as the products, then each price receives the sheet of its product. Prices without a product are dropped.
+
+**Check:** each barcode appears once among the products, so the join cannot create new rows. `relationship = "many-to-one"` stops the code if this is not true.
+
+Only the columns needed for the analysis are kept.
+
+```{r step1-join}
+prices_small <- prices %>%
+  mutate(code = normalise_barcode(product_code)) %>%
+  select(price_id = id, code, price, price_full, price_is_discounted, date, year, year_month,
+         location_id, shop_type, chain, city = location_osm_address_city, proof_type)
+
+products_small <- products %>%
+  select(code, product_name, category, qty, qty_unit,
+         nutriscore, nutriscore_grade, nutriscore_score, nova, private_label, starts_with("claim_"),
+         energy_kcal_100g, proteins_100g, fat_100g, saturated_fat_100g, carbohydrates_100g,
+         sugars_100g, fiber_100g, salt_100g, categories_tags, off_source)
+
+merged <- prices_small %>%
+  inner_join(products_small, by = "code", relationship = "many-to-one", na_matches = "never")
+
+log_step(prices_small, merged,
+         step_id = "1",
+         rule    = paste0("Join prices and products by barcode; drop prices without a product sheet. Match rate: ",
+                          round(100 * nrow(merged) / nrow(prices_small), 1), "%"),
+         bias    = "Low after the recovery of missing products (02b). Most prices still unmatched are non-food or have no known source.")
+```
+
+```{r step1-check, purl = FALSE}
+# Which prices are lost?
+prices %>%
+  mutate(matched = normalise_barcode(product_code) %in% products$code) %>%
+  count(matched, product_source)
+```
+
+# 2. Drop non-food products
+
+```{r step2-food}
+food <- merged %>%
+  filter(is.na(category) | category != "non_food")
+
+log_step(merged, food,
+         step_id = "2",
+         rule    = "Drop products of the category non_food (cosmetics, household products)",
+         bias    = "None expected: outside the scope of the study. Products without a category are kept here.")
+```
+
+# 3. The three prices
+
+| Outcome | Formula | Computed for |
+|---|---|---|
+| Price per kg | price / quantity x 1000 | products with a known quantity |
+| Price per 100 kcal | price / total kcal x 100 | at least 20 kcal per 100 g, which excludes water and diet drinks |
+| Price per g of protein | price / total protein | protein-rich categories, at least 3 g of protein per 100 g |
+
+- **Quantity:** 1 ml counts as 1 g. For drinks the first price is therefore a price per litre.
+- **Price:** the price actually paid. `price_is_discounted` tells full and discounted prices apart.
+- The thresholds (20 kcal and 3 g) are starting values, to be varied in the robustness checks.
+
+```{r step3-outcomes}
+protein_categories <- c("milk", "yogurt", "cheese", "dairy_desserts", "plant_milk", "eggs", "meat",
+                        "cured_meats", "fish_seafood", "legumes", "meat_alternatives")
+
+MIN_KCAL    <- 20
+MIN_PROTEIN <- 3
+
+outcomes <- food %>%
+  mutate(
+    price_kg      = 1000 * price / qty,
+    price_100kcal = if_else(energy_kcal_100g >= MIN_KCAL,
+                            100 * price / (qty / 100 * energy_kcal_100g), NA_real_),
+    price_g_protein = if_else(category %in% protein_categories & proteins_100g >= MIN_PROTEIN,
+                              price / (qty / 100 * proteins_100g), NA_real_)
+  )
+
+log_step(food, outcomes,
+         step_id = "3",
+         rule    = paste0("Compute the three outcomes; missing when the rule does not apply. Price per kg: ",
+                          sum(!is.na(outcomes$price_kg)), "; per 100 kcal: ", sum(!is.na(outcomes$price_100kcal)),
+                          "; per g of protein: ", sum(!is.na(outcomes$price_g_protein))),
+         bias    = "Each outcome has its own sample. Low-calorie products are absent from the second and most plant products from the third.")
+```
+
+```{r step3-check, purl = FALSE}
+outcomes %>%
+  select(price_kg, price_100kcal, price_g_protein) %>%
+  summary()
+
+# Median price by category: do the values look right?
+outcomes %>%
+  group_by(category) %>%
+  summarise(prices = n(),
+            across(c(price_kg, price_100kcal, price_g_protein), ~ round(median(.x, na.rm = TRUE), 2))) %>%
+  arrange(desc(price_kg)) %>%
+  print(n = 60)
+```
+
+# 4. Flag outliers within each category
+
+**Rule:** `outlier` is TRUE when the price per kg is below the 1st or above the 99th percentile of its category. Nothing is dropped: the flag lets us run the models with and without these prices.
+
+**Why flag and not drop:** some extreme prices are errors (a pack of sausages recorded as 0.25 g), others are real (saffron). The chunk below lists them for inspection by hand.
+
+```{r step4-outliers}
+flagged <- outcomes %>%
+  group_by(category) %>%
+  mutate(outlier = price_kg < quantile(price_kg, 0.01, na.rm = TRUE) |
+           price_kg > quantile(price_kg, 0.99, na.rm = TRUE)) %>%
+  ungroup()
+
+log_step(outcomes, flagged,
+         step_id = "4",
+         rule    = paste0("Flag prices per kg below the 1st or above the 99th percentile of their category: ",
+                          sum(flagged$outlier, na.rm = TRUE), " prices"),
+         bias    = "None at this stage: prices are flagged, not dropped.")
+```
+
+```{r step4-check, purl = FALSE}
+flagged %>%
+  filter(outlier, category != "herbs_spices") %>%
+  distinct(code, .keep_all = TRUE) %>%
+  select(product_name, category, price, qty, qty_unit, price_kg) %>%
+  arrange(desc(price_kg)) %>%
+  head(40)
+```
+
+# 5. Take logarithms
+
+Prices are very skewed: a few are extremely high. Logarithms reduce this, and make the coefficients of the models readable as percentages.
+
+```{r step5-logs}
+merged_prices <- flagged %>%
+  mutate(
+    log_price_kg        = log(price_kg),
+    log_price_100kcal   = log(price_100kcal),
+    log_price_g_protein = log(price_g_protein)
+  )
+```
+
+# 6. One row per product, shop and month
+
+**Rule:** full prices only, and the median price of each product, shop and month.
+
+**Why:** a product recorded many times in the same shop would otherwise weigh more than the others. The file with one row per price is kept for the robustness check.
+
+The outcomes are proportional to the price, so the median of each outcome matches the median price.
+
+```{r step6-cells}
+merged_cells <- merged_prices %>%
+  filter(!price_is_discounted) %>%
+  group_by(code, location_id, year_month) %>%
+  mutate(
+    n_prices = n(),
+    across(c(price, price_kg, price_100kcal, price_g_protein), median),
+    outlier  = any(outlier)
+  ) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  mutate(
+    log_price_kg        = log(price_kg),
+    log_price_100kcal   = log(price_100kcal),
+    log_price_g_protein = log(price_g_protein)
+  ) %>%
+  select(-price_id, -price_full, -price_is_discounted, -date, -proof_type)
+
+log_step(merged_prices, merged_cells,
+         step_id = "5",
+         rule    = paste0("Keep full prices only (", sum(merged_prices$price_is_discounted),
+                          " discounted prices left out), then one row per product, shop and month with the median price"),
+         bias    = "Low. Promotions are not covered by the main analysis; both choices are tested in the robustness checks.")
+```
+
+# 7. Save the results
+
+```{r save}
+write_parquet(merged_prices, here("data", "processed", "merged_prices.parquet"))
+write_parquet(merged_cells, here("data", "processed", "merged_cells.parquet"))
+write.csv(decisions, here("docs", "decisions_log_merge.csv"), row.names = FALSE)
+
+message("Saved ", nrow(merged_prices), " prices and ", nrow(merged_cells),
+        " product-shop-month rows (", Sys.Date(), ")")
+```
+
+# 8. What is still missing
+
+Starting point for Phase 1D, on the main file.
+
+```{r missing, purl = FALSE}
+merged_cells %>%
+  summarise(across(c(qty, nutriscore, nova, energy_kcal_100g, proteins_100g, category, private_label),
+                   ~ round(100 * mean(is.na(.x)), 1))) %>%
+  tidyr::pivot_longer(everything(), names_to = "variable", values_to = "missing_pct") %>%
+  arrange(desc(missing_pct))
+
+# Rows ready for the main model (price per kg)
+merged_cells %>%
+  filter(!is.na(price_kg), !is.na(nutriscore), !is.na(nova), !is.na(category), !is.na(private_label)) %>%
+  summarise(rows = n(), products = n_distinct(code), shops = n_distinct(location_id),
+            categories = n_distinct(category))
+```
+
+# Appendix: regenerate the script
+
+```{r purl, eval = FALSE, purl = FALSE}
+knitr::purl(
+  here::here("R", "notebooks", "04_merge.Rmd"),
+  output = here::here("R", "04_merge.R"),
+  documentation = 0
+)
+```
+
+

@@ -1,0 +1,6 @@
+"step","rule","rows_before","rows_after","rows_removed","possible_bias"
+"1","Join prices and products by barcode; drop prices without a product sheet. Match rate: 93.6%",183284,171583,11701,"Low after the recovery of missing products (02b). Most prices still unmatched are non-food or have no known source."
+"2","Drop products of the category non_food (cosmetics, household products)",171583,170589,994,"None expected: outside the scope of the study. Products without a category are kept here."
+"3","Compute the three outcomes; missing when the rule does not apply. Price per kg: 153671; per 100 kcal: 134726; per g of protein: 26732",170589,170589,0,"Each outcome has its own sample. Low-calorie products are absent from the second and most plant products from the third."
+"4","Flag prices per kg below the 1st or above the 99th percentile of their category: 3002 prices",170589,170589,0,"None at this stage: prices are flagged, not dropped."
+"5","Keep full prices only (4717 discounted prices left out), then one row per product, shop and month with the median price",170589,158354,12235,"Low. Promotions are not covered by the main analysis; both choices are tested in the robustness checks."
