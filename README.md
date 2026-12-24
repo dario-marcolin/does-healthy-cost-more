@@ -6,7 +6,7 @@ Real shop prices from **Open Prices** are joined to product sheets from **Open F
 
 Final project for the course *Use of Data Science: Challenges and Limits*, Aix-Marseille Université (2026/2027).
 
-**Authors:** Dario Marcolin, Hamza
+**Authors:** Dario Marcolin, Hamza Boukhatem
 
 ---
 
