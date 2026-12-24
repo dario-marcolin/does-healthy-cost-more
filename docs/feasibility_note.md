@@ -63,6 +63,7 @@ Other counts: **45,707** distinct products matched, recorded in **2,474** distin
     -   non-food products (cosmetics, cleaning products, pet food), which are absent from the food export: a legitimate exclusion to document;
     -   barcode format problems (lost leading zeros, 8 vs 13 digits): an error to correct before the join;
     -   bulk imports from a single shop (`proof_type`) carrying codes unknown to Open Food Facts: a possible source of concentration bias.
+    **Update, 24 December 2026:** the main cause was another one: the Parquet export was incomplete. With the official CSV export the match rate rises to 93.6%. See `2026-12-24-product-recovery.md`.
 2.  **Category criterion.** To be computed once the category tree is simplified (Phase 1, step B5).
 3.  **Concentration of shops.** Check how much of the sample comes from the few largest contributing shops.
 4.  **Consistency between sources.** Open Prices already carries some product information copied from Open Food Facts (`product_nutriscore_grade`, `product_nova_group`, `product_categories_tags`...). Comparing it with our filtered file is a free consistency check.

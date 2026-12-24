@@ -1,0 +1,16 @@
+"status","product_source","prices","products","median_price","median_scans","nutriscore_known_pct","nova4_pct"
+"1. Matched from the start","off",79937,41237,3.05,4,74.6,55
+"1. Matched from the start","obf",1808,1095,4.39,3,1.1,97
+"1. Matched from the start","opf",799,472,3.29,2,4,81.8
+"1. Matched from the start","opff",182,127,3.12,3,9.2,81.8
+"1. Matched from the start","unknown",129,104,4.6,0,NA,NA
+"3. Recovered from the CSV","off",87916,20740,2.63,45,92.5,61.5
+"3. Recovered from the CSV","obf",500,290,3.505,16,0.3,100
+"3. Recovered from the CSV","opf",130,76,2.975,4,1.2,100
+"3. Recovered from the CSV","unknown",113,51,3.26,0,NA,NA
+"3. Recovered from the CSV","opff",70,29,1.62,11,23.9,71.9
+"4. Still missing","unknown",9469,8249,5.1,0,NA,NA
+"4. Still missing","opf",1170,914,4.49,0,2.8,85.7
+"4. Still missing","obf",560,378,5.52,0,0,90
+"4. Still missing","off",406,261,3.055,2,64.6,63
+"4. Still missing","opff",95,80,3.39,1,9,55.6
