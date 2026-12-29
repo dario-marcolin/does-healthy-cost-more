@@ -18,3 +18,4 @@ data/processed/*
 # File di sistema
 .DS_Store
 Thumbs.db
+.RDataTmp
