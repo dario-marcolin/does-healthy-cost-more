@@ -1,0 +1,502 @@
+---
+title: "Phase 1D: missing values"
+author: "Dario Marcolin, Hamza Boukhatem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include = FALSE, purl = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This notebook is the **source** of `R/05_missing_values.R`. Chunks used only to look at the data are marked `purl = FALSE`. Never edit the script by hand: regenerate it with the chunk in the appendix.
+
+**Input:** `data/processed/merged_cells.parquet`, `data/processed/prices_clean.parquet`, `data/processed/products_clean.parquet`
+**Output:** `data/processed/analysis.parquet` (the final dataset), `docs/decisions_log_missing.csv`
+
+# 0. Packages and data
+
+```{r packages}
+library(here)
+library(arrow)
+library(dplyr)
+library(ggplot2)
+
+source(here("R", "00_functions.R"))
+```
+
+```{r load}
+cells <- read_parquet(here("data", "processed", "merged_cells.parquet"))
+```
+
+```{r log-helper}
+decisions <- tibble(
+  step          = character(),
+  rule          = character(),
+  rows_before   = integer(),
+  rows_after    = integer(),
+  rows_removed  = integer(),
+  possible_bias = character()
+)
+
+log_step <- function(before, after, step_id, rule, bias = NA_character_) {
+  new_row <- tibble(
+    step          = step_id,
+    rule          = rule,
+    rows_before   = nrow(before),
+    rows_after    = nrow(after),
+    rows_removed  = nrow(before) - nrow(after),
+    possible_bias = bias
+  )
+  decisions <<- decisions |>
+    filter(step != step_id) |>
+    bind_rows(new_row)
+  invisible(after)
+}
+```
+
+# 1. Remove the remaining non-food products
+
+**Rule:** drop the products that Open Prices links to Open Beauty Facts (`obf`), Open Products Facts (`opf`) or Open Pet Food Facts (`opff`).
+
+**Why:** the filter of Phase 1C only used our category `non_food`. Cosmetics, cleaning products and pet food without a precise category were not caught.
+
+```{r step1-non-food}
+non_food_codes <- open_dataset(here("data", "processed", "prices_clean.parquet")) %>%
+  select(product_code, product_source) %>%
+  collect() %>%
+  filter(product_source %in% c("obf", "opf", "opff")) %>%
+  mutate(code = normalise_barcode(product_code)) %>%
+  distinct(code)
+
+food <- cells %>%
+  filter(!code %in% non_food_codes$code)
+
+log_step(cells, food,
+         step_id = "1",
+         rule    = "Drop products listed in the sister databases for cosmetics, pet food and other goods",
+         bias    = "None expected: outside the scope of the study.")
+```
+
+```{r step1-check, purl = FALSE}
+# Which products are removed? They should not be food
+set.seed(1)
+cells %>%
+  filter(code %in% non_food_codes$code, !is.na(product_name)) %>%
+  distinct(code, .keep_all = TRUE) %>%
+  slice_sample(n = 15) %>%
+  select(product_name, category, price)
+```
+
+# 2. What is missing, and where?
+
+Before choosing a treatment, we check if the values are missing at random.
+
+```{r step2-overview, purl = FALSE}
+food %>%
+  summarise(across(c(qty, nutriscore, nova, energy_kcal_100g, proteins_100g, category, private_label),
+                   ~ round(100 * mean(is.na(.x)), 1))) %>%
+  tidyr::pivot_longer(everything(), names_to = "variable", values_to = "missing_pct") %>%
+  arrange(desc(missing_pct))
+```
+
+```{r step2-by-category, purl = FALSE, fig.height = 9}
+# Share of missing Nutri-Score and NOVA in each category
+food %>%
+  mutate(category = coalesce(category, "(no category)")) %>%
+  group_by(category) %>%
+  summarise(`Nutri-Score` = 100 * mean(is.na(nutriscore)),
+            NOVA          = 100 * mean(is.na(nova))) %>%
+  mutate(category = reorder(category, `Nutri-Score`)) %>%
+  tidyr::pivot_longer(-category, names_to = "variable", values_to = "missing_pct") %>%
+  ggplot(aes(x = missing_pct, y = category)) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(~ variable) +
+  labs(title = "Missing values by category", x = "Rows with a missing value (%)", y = NULL) +
+  theme_minimal()
+```
+
+```{r step2-by-group, purl = FALSE}
+# By type of brand and by type of shop
+food %>%
+  group_by(private_label) %>%
+  summarise(rows = n(), nutriscore_missing = round(100 * mean(is.na(nutriscore)), 1),
+            nova_missing = round(100 * mean(is.na(nova)), 1),
+            qty_missing = round(100 * mean(is.na(qty)), 1))
+
+food %>%
+  group_by(shop_type) %>%
+  summarise(rows = n(), nutriscore_missing = round(100 * mean(is.na(nutriscore)), 1),
+            nova_missing = round(100 * mean(is.na(nova)), 1),
+            qty_missing = round(100 * mean(is.na(qty)), 1))
+```
+
+**Reading:** the values are **not missing at random**. The Nutri-Score is almost always missing for alcohol, baby food, herbs and coffee, and rarely for biscuits or yogurts.
+
+Open Food Facts also tells us why a Nutri-Score is missing:
+
+```{r step2-reason, purl = FALSE}
+food %>%
+  filter(is.na(nutriscore)) %>%
+  count(nutriscore_grade, sort = TRUE)
+```
+
+- `not-applicable`: the Nutri-Score does not exist for this product (alcohol, baby food, spices...).
+- `unknown`: the Nutri-Score could exist, but the sheet is incomplete.
+
+# 3. Products where the Nutri-Score does not apply
+
+**Rule:** drop them. Computing a grade would invent something that does not exist.
+
+```{r step3-not-applicable}
+applicable <- food %>%
+  filter(!nutriscore_grade %in% "not-applicable")
+
+log_step(food, applicable,
+         step_id = "2",
+         rule    = "Drop products where the Nutri-Score does not apply (alcohol, baby food, spices...)",
+         bias    = "None for our question, but the results do not cover these products.")
+```
+
+# 4. Compute the missing Nutri-Scores
+
+The Nutri-Score is a public formula, so a missing grade can be computed from the nutrients instead of being guessed. We use the 2023 rules, the same as in our data (checked in Phase 1B).
+
+## 4.1 How the formula works
+
+1. **Bad points** for energy, sugars, saturated fat and salt.
+2. **Good points** for fibre, protein, and fruit, vegetables and legumes.
+3. Score = bad points - good points. A low score gives A, a high score gives E.
+
+Three groups have special rules: drinks, fats and nuts, cheeses. Red meat gets at most 2 points for protein.
+
+## 4.2 Prepare the data
+
+One row per product. The share of fruit, vegetables and legumes is in the `nutriments` column of `products_clean.parquet`. When it or the fibre is missing, we count 0 points.
+
+```{r step4-prepare}
+products <- applicable %>%
+  distinct(code, .keep_all = TRUE) %>%
+  select(code, product_name, category, categories_tags, nutriscore, energy_kcal_100g, sugars_100g,
+         saturated_fat_100g, fat_100g, salt_100g, fiber_100g, proteins_100g)
+
+# open_dataset() and not read_parquet(col_select = ): with nested columns such as
+# nutriments, col_select can return the wrong columns
+nutriments <- open_dataset(here("data", "processed", "products_clean.parquet")) %>%
+  select(code, nutriments) %>%
+  filter(code %in% products$code) %>%
+  collect()
+
+# Each product has a small table with one row per nutrient: read the row we need
+get_fruit <- function(x) {
+  if (!"fruits-vegetables-legumes" %in% x$name) return(NA_real_)
+  as.numeric(x[["100g"]][match("fruits-vegetables-legumes", x$name)])
+}
+nutriments$fruit_100g <- vapply(nutriments$nutriments, get_fruit, numeric(1))
+
+# TRUE when the product has at least one of the tags
+has_tag <- function(tags) {
+  vapply(products$categories_tags, function(x) any(tags %in% x), logical(1))
+}
+
+products <- products %>%
+  mutate(
+    water  = has_tag("en:spring-waters") & !has_tag(c("en:flavored-waters", "en:flavoured-waters")),
+    drink  = (has_tag(c("en:beverages", "en:beverage-preparations")) &
+                !has_tag(c("en:soups", "en:meal-replacement"))) |
+      has_tag(c("en:milks", "en:plant-based-milk-alternatives", "en:dairy-drinks")),
+    fat_nut = has_tag(c("en:fats", "en:creams", "en:nuts", "en:peanuts", "en:nut-butters",
+                        "en:peanut-butters", "en:sunflower-seeds", "en:sesame-seeds", "en:linseeds",
+                        "en:pumpkin-seeds", "en:chia-seeds")) & !has_tag("en:chestnuts"),
+    cheese = has_tag("en:cheeses") & !has_tag("fr:fromages-blancs"),
+    red_meat = has_tag(c("en:beef", "en:pork", "en:lamb-meat", "en:hams", "en:sausages", "en:bacon",
+                         "en:prepared-meats")) &
+      !has_tag(c("en:poultries", "en:chickens", "en:turkeys", "en:poultry-hams", "en:poultry-sausages")),
+    # Products to be mixed with water or milk before eating or drinking
+    to_prepare = has_tag(c("en:dried-products-to-be-rehydrated", "en:cocoa-and-chocolate-powders",
+                           "en:dessert-mixes", "en:flavoured-syrups", "en:instant-beverages",
+                           "en:beverage-preparations"))
+  ) %>%
+  left_join(select(nutriments, code, fruit_100g), by = "code")
+```
+
+## 4.3 The formula
+
+`points()` counts how many limits a value exceeds: with limits 3, 6 and 9, a value of 7 gets 2 points. The limits come from the official 2023 rules, as written in the [Open Food Facts code](https://github.com/openfoodfacts/openfoodfacts-server/blob/main/lib/ProductOpener/Nutriscore.pm).
+
+```{r step4-formula}
+points <- function(value, limits) {
+  rowSums(outer(round(value, 3), limits, ">"))
+}
+
+scored <- products %>%
+  mutate(
+    energy_kj = energy_kcal_100g * 4.184,
+    fiber     = coalesce(fiber_100g, 0),
+    fruit     = coalesce(fruit_100g, 0),
+    fat_ratio = if_else(fat_100g > 0, 100 * saturated_fat_100g / fat_100g, 0),
+
+    # Bad points
+    p_energy = case_when(
+      drink   ~ points(energy_kj, c(30, 90, 150, 210, 240, 270, 300, 330, 360, 390)),
+      fat_nut ~ points(saturated_fat_100g * 37, seq(120, 1200, by = 120)),
+      TRUE    ~ points(energy_kj, seq(335, 3350, by = 335))
+    ),
+    p_sugar = case_when(
+      drink ~ points(sugars_100g, c(0.5, 2, 3.5, 5, 6, 7, 8, 9, 10, 11)),
+      TRUE  ~ points(sugars_100g, c(3.4, 6.8, 10, 14, 17, 20, 24, 27, 31, 34, 37, 41, 44, 48, 51))
+    ),
+    p_satfat = case_when(
+      fat_nut ~ points(fat_ratio, c(10, 16, 22, 28, 34, 40, 46, 52, 58, 64) - 0.001),  # here "equal" counts
+      TRUE    ~ points(saturated_fat_100g, 1:10)
+    ),
+    p_salt = points(salt_100g, round(seq(0.2, 4, by = 0.2), 1)),
+    bad    = p_energy + p_sugar + p_satfat + p_salt,
+
+    # Good points
+    p_fiber = points(fiber, c(3, 4.1, 5.2, 6.3, 7.4)),
+    p_fruit = case_when(
+      drink ~ points(fruit, c(40, 40, 60, 60, 80, 80)),
+      TRUE  ~ points(fruit, c(40, 60, 80, 80, 80))
+    ),
+    p_protein = case_when(
+      drink ~ points(proteins_100g, c(1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3)),
+      TRUE  ~ points(proteins_100g, c(2.4, 4.8, 7.2, 9.6, 12, 14, 17))
+    ),
+    p_protein = if_else(red_meat, pmin(p_protein, 2), p_protein),
+    # Protein does not count when there are too many bad points
+    protein_counts = drink | cheese | bad < if_else(fat_nut, 7, 11),
+    p_protein = if_else(protein_counts, p_protein, 0),
+
+    score = bad - p_fiber - p_fruit - p_protein,
+
+    # From the score to the letter
+    computed = case_when(
+      is.na(score) ~ NA_character_,
+      water        ~ "A",
+      drink        ~ as.character(cut(score, c(-Inf, 2, 6, 9, Inf), labels = c("B", "C", "D", "E"))),
+      fat_nut      ~ as.character(cut(score, c(-Inf, -6, 2, 10, 18, Inf), labels = c("A", "B", "C", "D", "E"))),
+      TRUE         ~ as.character(cut(score, c(-Inf, 0, 2, 10, 18, Inf), labels = c("A", "B", "C", "D", "E")))
+    )
+  )
+```
+
+## 4.4 Test: does our formula find the right grade?
+
+We compute the grade of the products that **already have one**, and compare the two.
+
+```{r step4-test}
+test <- scored %>%
+  filter(!is.na(nutriscore), !is.na(computed), !is.na(category)) %>%
+  group_by(category) %>%
+  summarise(products = n(), correct_pct = round(100 * mean(computed == nutriscore), 1)) %>%
+  arrange(correct_pct)
+```
+
+```{r step4-test-check, purl = FALSE}
+# All products together
+scored %>%
+  filter(!is.na(nutriscore), !is.na(computed)) %>%
+  summarise(products = n(), correct_pct = round(100 * mean(computed == nutriscore), 1))
+
+# By category
+print(test, n = 60)
+
+# Rows: grade of Open Food Facts. Columns: our grade
+scored %>%
+  filter(!is.na(nutriscore), !is.na(computed)) %>%
+  with(table(official = nutriscore, computed))
+```
+
+**Reading:** the formula finds the right grade for 92.6% of the products, and most errors are of one letter only. It is weaker in two cases:
+
+- **soft drinks:** the rules add 4 points for sweeteners, and our data do not say if a drink contains them;
+- **fruit, juices, compotes, vegetables, legumes and oils:** the share of fruit and vegetables decides the grade, and it is missing for the products recovered from the CSV.
+
+## 4.5 Use the computed grade
+
+**Rule:** a missing grade is replaced by the computed one only when:
+
+- the test above gives at least 90% of correct grades in that category, on at least 100 products;
+- the product has a category (without it we cannot know if it is a drink or a food);
+- it is not a product to be mixed with water or milk (instant noodles, stock cubes, syrups, powders): the grade depends on the prepared product, and we only have the nutrients of the dry one. Drinks above 100 kcal per 100 g are treated in the same way;
+- the energy is not 0, which is an error for a solid food.
+
+The column `nutriscore_source` tells the two kinds of grades apart, so the models can be run with and without the computed ones.
+
+```{r step4-apply}
+MIN_CORRECT  <- 90
+MIN_PRODUCTS <- 100
+
+good_categories <- test %>%
+  filter(correct_pct >= MIN_CORRECT, products >= MIN_PRODUCTS, category != "other") %>%
+  pull(category)
+
+new_grades <- scored %>%
+  filter(is.na(nutriscore), !is.na(computed),
+         category %in% good_categories,
+         !to_prepare,
+         !(drink & energy_kcal_100g > 100),
+         drink | energy_kcal_100g > 0) %>%
+  select(code, computed)
+
+imputed <- applicable %>%
+  left_join(new_grades, by = "code") %>%
+  mutate(
+    nutriscore_source = case_when(
+      !is.na(nutriscore) ~ "Open Food Facts",
+      !is.na(computed)   ~ "computed"
+    ),
+    nutriscore = factor(coalesce(as.character(nutriscore), computed),
+                        levels = c("A", "B", "C", "D", "E"), ordered = TRUE)
+  ) %>%
+  select(-computed)
+
+log_step(applicable, imputed,
+         step_id = "3",
+         rule    = paste0("Compute missing Nutri-Scores with the 2023 formula, in the ", length(good_categories),
+                          " categories where it finds at least ", MIN_CORRECT, "% of the known grades. Products: ",
+                          nrow(new_grades), "; rows: ", sum(imputed$nutriscore_source %in% "computed"),
+                          "; rows still missing: ", sum(is.na(imputed$nutriscore))),
+         bias    = "Low: few rows, and all flagged in nutriscore_source.")
+```
+
+```{r step4-apply-check, purl = FALSE}
+imputed %>% count(nutriscore_source)
+
+# Do the new grades look right?
+set.seed(1)
+imputed %>%
+  filter(nutriscore_source == "computed") %>%
+  distinct(code, .keep_all = TRUE) %>%
+  slice_sample(n = 20) %>%
+  select(product_name, category, energy_kcal_100g, sugars_100g, saturated_fat_100g, nutriscore)
+
+# Why are the other grades still missing?
+imputed %>%
+  filter(is.na(nutriscore)) %>%
+  mutate(reason = case_when(
+    is.na(energy_kcal_100g) | is.na(sugars_100g) | is.na(saturated_fat_100g) |
+      is.na(salt_100g) | is.na(proteins_100g) ~ "1. nutrients missing",
+    is.na(category) ~ "2. no category",
+    TRUE ~ "3. formula not reliable for this product"
+  )) %>%
+  count(reason)
+```
+
+# 5. Drop the rows that are still incomplete
+
+| Variable | Treatment | Why |
+|---|---|---|
+| Quantity | drop the row | without it there is no price per kg: filling it would invent our outcome |
+| Nutri-Score, NOVA | drop the row | they are what we study: a guess would influence the result |
+| Category, private label | drop the row | few rows, and no reliable way to find the value |
+| Energy, protein | keep the row | only the price per 100 kcal or per g of protein is missing |
+
+```{r step5-complete}
+with_qty <- imputed %>% filter(!is.na(price_kg))
+log_step(imputed, with_qty,
+         step_id = "4",
+         rule    = "Drop rows without a quantity (no price per kg)",
+         bias    = "Moderate: see the comparison in section 6.")
+
+with_nutriscore <- with_qty %>% filter(!is.na(nutriscore))
+log_step(with_qty, with_nutriscore,
+         step_id = "5",
+         rule    = "Drop rows without a Nutri-Score",
+         bias    = "Moderate: see the comparison in section 6.")
+
+with_nova <- with_nutriscore %>% filter(!is.na(nova))
+log_step(with_nutriscore, with_nova,
+         step_id = "6",
+         rule    = "Drop rows without a NOVA group",
+         bias    = "Moderate: see the comparison in section 6.")
+
+analysis <- with_nova %>% filter(!is.na(category), !is.na(private_label))
+log_step(with_nova, analysis,
+         step_id = "7",
+         rule    = "Drop rows without a category or a brand",
+         bias    = "Low: few rows.")
+```
+
+# 6. Are the dropped rows different?
+
+We compare the rows we keep with the incomplete rows we drop. If they are similar, dropping them changes little.
+
+```{r step6-bias}
+comparison <- imputed %>%
+  mutate(group = if_else(is.na(price_kg) | is.na(nutriscore) | is.na(nova) |
+                           is.na(category) | is.na(private_label), "dropped", "kept")) %>%
+  group_by(group) %>%
+  summarise(
+    rows                 = n(),
+    products             = n_distinct(code),
+    median_price         = median(price),
+    median_price_kg      = round(median(price_kg, na.rm = TRUE), 2),
+    private_label_pct    = round(100 * mean(private_label, na.rm = TRUE), 1),
+    organic_pct          = round(100 * mean(claim_organic, na.rm = TRUE), 1),
+    nutriscore_AB_pct    = round(100 * mean(nutriscore <= "B", na.rm = TRUE), 1),
+    nova4_pct            = round(100 * mean(nova == 4, na.rm = TRUE), 1)
+  )
+comparison
+```
+
+The same comparison **inside each category** is fairer, because the dropped rows do not have the same mix of products.
+
+```{r step6-within, purl = FALSE}
+imputed %>%
+  filter(!is.na(category), !is.na(price_kg)) %>%
+  mutate(kept = !is.na(nutriscore) & !is.na(nova) & !is.na(private_label)) %>%
+  group_by(category) %>%
+  summarise(kept_rows = sum(kept), dropped_rows = sum(!kept),
+            price_kg_kept = median(price_kg[kept]), price_kg_dropped = median(price_kg[!kept])) %>%
+  filter(dropped_rows >= 50) %>%
+  mutate(difference_pct = round(100 * (price_kg_dropped / price_kg_kept - 1))) %>%
+  arrange(difference_pct) %>%
+  print(n = 60)
+```
+
+**Reading, to report in the limits:** the dropped rows are **not a random sample**. Overall they cost more per kg and are less often private labels. Within the same category they are also more expensive in most cases. Our results therefore describe well-documented products better than expensive or niche ones.
+
+Two categories shrink a lot: most eggs are sold by number and have no weight, and most coffees and teas have no Nutri-Score.
+
+# 7. Save the results
+
+```{r save}
+write_parquet(analysis, here("data", "processed", "analysis.parquet"))
+write.csv(decisions, here("docs", "decisions_log_missing.csv"), row.names = FALSE)
+
+message("Saved ", nrow(analysis), " rows and ", n_distinct(analysis$code), " products (", Sys.Date(), ")")
+```
+
+# 8. Final check
+
+```{r final-check, purl = FALSE}
+decisions
+
+analysis %>%
+  summarise(rows = n(), products = n_distinct(code), shops = n_distinct(location_id),
+            categories = n_distinct(category),
+            with_price_100kcal = sum(!is.na(price_100kcal)),
+            with_price_g_protein = sum(!is.na(price_g_protein)))
+
+analysis %>% count(nutriscore, nutriscore_source)
+analysis %>% count(nova)
+
+# Small categories may be too small for the models
+analysis %>% count(category) %>% arrange(n) %>% head(10)
+```
+
+# Appendix: regenerate the script
+
+```{r purl, eval = FALSE, purl = FALSE}
+knitr::purl(
+  here::here("R", "notebooks", "05_missing_values.Rmd"),
+  output = here::here("R", "05_missing_values.R"),
+  documentation = 0
+)
+```
