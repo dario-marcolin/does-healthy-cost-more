@@ -1,0 +1,501 @@
+---
+title: "Phase 2: exploratory analysis"
+author: "Dario Marcolin, Hamza Boukhatem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This notebook is for **looking at the final data** before the models. It does not change the dataset.
+
+**Input:** `data/processed/analysis.parquet` (built in Phase 1D)
+
+# 0. Packages and data
+
+```{r packages}
+library(here)
+library(arrow)
+library(dplyr)
+```
+
+```{r load}
+analysis <- read_parquet(here("data", "processed", "analysis.parquet"))
+```
+
+One row is one product, in one shop, in one month.
+
+```{r view, eval = interactive()}
+# Opens the full table in RStudio (skipped when knitting)
+View(analysis)
+```
+
+```{r glimpse}
+glimpse(analysis)
+```
+
+# 1. What the columns mean
+
+| Columns | Meaning |
+|---|---|
+| `code`, `product_name`, `category` | the product |
+| `location_id`, `shop_type`, `chain`, `city` | the shop |
+| `year`, `year_month` | when the price was recorded |
+| `price`, `n_prices` | median price of the pack in €, and how many prices it summarises |
+| `qty`, `qty_unit` | size of the pack in g or ml |
+| `price_kg`, `price_100kcal`, `price_g_protein` | the three prices we compare |
+| `log_price_...` | their logarithms, for the models |
+| `nutriscore`, `nutriscore_source` | grade from A to E, and whether it is official or computed by us |
+| `nova` | degree of processing, from 1 (unprocessed) to 4 (ultra-processed) |
+| `private_label` | TRUE for a retailer brand |
+| `claim_...` | organic, high protein, no added sugar, light |
+| `..._100g` | nutrients per 100 g |
+| `outlier` | TRUE when the price per kg is extreme for its category |
+
+# 2. Prepare the charts
+
+A product recorded in many shops and months has many rows. To avoid giving it more weight, most charts use **one row per product**, with the median of its prices.
+
+```{r products}
+library(tidyr)
+library(ggplot2)
+
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank()))
+BLUE   <- "#257de0"
+ORANGE <- "#f47230"
+
+products <- analysis %>%
+  group_by(code) %>%
+  summarise(
+    across(c(price_kg, price_100kcal, price_g_protein), median),
+    across(c(product_name, category, nutriscore, nova, private_label,
+             claim_organic, claim_high_protein, claim_no_added_sugar, claim_light,
+             energy_kcal_100g, proteins_100g, sugars_100g, saturated_fat_100g, salt_100g, fiber_100g), first)
+  )
+
+# Names shown in the charts
+price_names <- c(price_kg = "Per kg", price_100kcal = "Per 100 kcal", price_g_protein = "Per g of protein")
+
+nrow(products)
+```
+
+# 3. One variable at a time
+
+## 3.1 Summary table
+
+```{r summary-numbers}
+products %>%
+  select(starts_with("price_"), ends_with("_100g")) %>%
+  pivot_longer(everything(), names_to = "variable") %>%
+  group_by(variable) %>%
+  summarise(mean = mean(value, na.rm = TRUE), median = median(value, na.rm = TRUE),
+            sd = sd(value, na.rm = TRUE), min = min(value, na.rm = TRUE), max = max(value, na.rm = TRUE),
+            missing_pct = 100 * mean(is.na(value))) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+**Reading:** for the three prices the mean is much higher than the median, because a few products are extremely expensive. We therefore describe prices with the **median**.
+
+## 3.2 The three prices
+
+```{r prices-long}
+prices_long <- products %>%
+  pivot_longer(c(price_kg, price_100kcal, price_g_protein), names_to = "metric", values_to = "price") %>%
+  filter(!is.na(price)) %>%
+  mutate(metric = factor(price_names[metric], levels = price_names))
+```
+
+```{r hist-raw, fig.height = 3.5, fig.width = 9}
+# The most expensive 1% is hidden, otherwise the bars would be unreadable
+prices_long %>%
+  group_by(metric) %>%
+  filter(price <= quantile(price, 0.99)) %>%
+  ggplot(aes(x = price)) +
+  geom_histogram(bins = 40, fill = BLUE, colour = "white", linewidth = 0.2) +
+  facet_wrap(~ metric, scales = "free") +
+  labs(title = "Most products are cheap, a few are very expensive",
+       subtitle = "Without the most expensive 1%", x = "Price (€)", y = "Products")
+```
+
+```{r hist-log, fig.height = 3.5, fig.width = 9}
+prices_long %>%
+  ggplot(aes(x = price)) +
+  geom_histogram(bins = 50, fill = BLUE, colour = "white", linewidth = 0.2) +
+  scale_x_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  facet_wrap(~ metric, scales = "free") +
+  labs(title = "On a logarithmic scale the prices are almost symmetric",
+       x = "Price (€, logarithmic scale)", y = "Products")
+```
+
+**Reading:** the raw prices have a long tail on the right. The logarithm removes most of it, which is why the models will use log prices.
+
+## 3.3 Nutri-Score and NOVA
+
+```{r bar-scores, fig.height = 3.5, fig.width = 9}
+products %>%
+  mutate(nutriscore = as.character(nutriscore), nova = as.character(nova)) %>%
+  pivot_longer(c(nutriscore, nova), names_to = "variable", values_to = "value") %>%
+  count(variable, value) %>%
+  group_by(variable) %>%
+  mutate(pct = 100 * n / sum(n),
+         variable = if_else(variable == "nova", "NOVA group", "Nutri-Score")) %>%
+  ggplot(aes(x = value, y = pct)) +
+  geom_col(fill = BLUE, width = 0.7) +
+  geom_text(aes(label = paste0(round(pct), "%")), vjust = -0.4, size = 3.5) +
+  facet_wrap(~ variable, scales = "free_x") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Most products are ultra-processed (NOVA 4)", x = NULL, y = "Products (%)")
+```
+
+**Reading:** more than half of the products are NOVA 4. NOVA 2 (oils, butter, sugar, honey) is only 3% of the products, so its results are less reliable. The Nutri-Score is better spread, with fewer B.
+
+## 3.4 Categories
+
+```{r bar-categories, fig.height = 8}
+products %>%
+  count(category) %>%
+  ggplot(aes(x = n, y = reorder(category, n))) +
+  geom_col(fill = BLUE, width = 0.7) +
+  geom_text(aes(label = n), hjust = -0.15, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Products by category", x = "Products", y = NULL)
+```
+
+**Reading:** ready meals and sauces are the largest categories. Eggs (19 products) and supplements (1) are too small for the models. Fruit is almost absent, because fresh fruit has no barcode.
+
+## 3.5 Private labels and claims
+
+```{r bar-claims, fig.height = 3}
+products %>%
+  summarise(across(c(private_label, starts_with("claim_")), ~ 100 * mean(.x))) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "pct") %>%
+  mutate(feature = recode(feature, private_label = "Private label", claim_organic = "Organic",
+                          claim_high_protein = "High protein", claim_no_added_sugar = "No added sugar",
+                          claim_light = "Light")) %>%
+  ggplot(aes(x = pct, y = reorder(feature, pct))) +
+  geom_col(fill = BLUE, width = 0.65) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")), hjust = -0.15, size = 3.5) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Private labels and claims", x = "Products (%)", y = NULL)
+```
+
+**Reading:** private labels are 41% of the products but 30% of the rows: each one is recorded less often than a national brand. Apart from organic, few products have a claim, also because a claim missing from the sheet counts as "no".
+
+## 3.6 Shops
+
+Here we count the rows (prices), because the shop is not a feature of the product.
+
+```{r bar-shops, fig.height = 3.2}
+analysis %>%
+  count(shop_type) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(x = pct, y = reorder(shop_type, pct))) +
+  geom_col(fill = BLUE, width = 0.7) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")), hjust = -0.15, size = 3.5) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Type of shop", x = "Rows (%)", y = NULL)
+```
+
+**Reading:** supermarkets dominate, with 69% of the rows. Hard discount is only 1.4% of the rows.
+
+# 4. Two variables at a time
+
+## 4.1 Price and Nutri-Score, within the largest categories
+
+We compare products of the same category: yogurts with yogurts, biscuits with biscuits. A box is drawn only when it has at least 20 products.
+
+```{r box-function}
+top_categories <- products %>%
+  filter(category != "other") %>%
+  count(category, sort = TRUE) %>%
+  head(9) %>%
+  pull(category)
+
+box_plot <- function(group, metric, title) {
+  products %>%
+    filter(category %in% top_categories, !is.na(.data[[metric]])) %>%
+    mutate(category = factor(category, levels = top_categories)) %>%
+    group_by(category, .data[[group]]) %>%
+    filter(n() >= 20) %>%
+    group_by(category) %>%
+    # Hide the extreme 1% on each side, so that the boxes are readable
+    filter(between(.data[[metric]], quantile(.data[[metric]], 0.01), quantile(.data[[metric]], 0.99))) %>%
+    ungroup() %>%
+    ggplot(aes(x = .data[[group]], y = .data[[metric]])) +
+    geom_boxplot(fill = BLUE, alpha = 0.35, colour = "grey25", outlier.shape = NA, width = 0.65) +
+    scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+    facet_wrap(~ category, scales = "free_y") +
+    labs(title = title, subtitle = "Without the extreme 1% on each side of every category",
+         x = if_else(group == "nova", "NOVA group", "Nutri-Score"),
+         y = paste(price_names[metric], "(€, logarithmic scale)"))
+}
+```
+
+```{r box-nutriscore-kg, fig.height = 7, fig.width = 9}
+box_plot("nutriscore", "price_kg", "Price per kg by Nutri-Score")
+```
+
+```{r box-nutriscore-kcal, fig.height = 7, fig.width = 9}
+box_plot("nutriscore", "price_100kcal", "Price per 100 kcal by Nutri-Score")
+```
+
+To summarise, we count in how many categories the better grades (A and B) cost more than the worse ones (D and E). Only categories with at least 20 products on each side are used.
+
+```{r count-categories}
+products %>%
+  filter(category != "other", nutriscore != "C") %>%
+  mutate(group = if_else(nutriscore <= "B", "AB", "DE")) %>%
+  pivot_longer(c(price_kg, price_100kcal, price_g_protein), names_to = "metric", values_to = "price") %>%
+  filter(!is.na(price)) %>%
+  group_by(metric, category, group) %>%
+  summarise(price = median(price), n = n(), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = c(price, n)) %>%
+  filter(n_AB >= 20, n_DE >= 20) %>%
+  mutate(metric = factor(price_names[metric], levels = price_names)) %>%
+  group_by(metric) %>%
+  summarise(categories = n(), AB_more_expensive = sum(price_AB > price_DE),
+            AB_cheaper = sum(price_AB < price_DE))
+```
+
+**Reading:** per kg there is no general rule: the better grades cost less in cheese and ready meals, more in biscuits. Per 100 kcal they cost more in most categories.
+
+## 4.2 Price and NOVA, within the largest categories
+
+```{r box-nova-kg, fig.height = 7, fig.width = 9}
+box_plot("nova", "price_kg", "Price per kg by NOVA group")
+```
+
+```{r box-nova-kcal, fig.height = 7, fig.width = 9}
+box_plot("nova", "price_100kcal", "Price per 100 kcal by NOVA group")
+```
+
+**Reading:** in these categories NOVA 4 is usually cheaper than NOVA 3, both per kg and per 100 kcal (biscuits, chocolate, pastries). NOVA 1 and 2 are missing in many panels, because these foods are almost always processed.
+
+## 4.3 A price that can be compared across categories
+
+To put all categories in the same chart, we divide each price by the **median price of its category**. A value of 1.10 means 10% more expensive than the typical product of the same category.
+
+```{r relative}
+relative <- products %>%
+  group_by(category) %>%
+  mutate(across(c(price_kg, price_100kcal, price_g_protein), ~ .x / median(.x, na.rm = TRUE))) %>%
+  ungroup() %>%
+  pivot_longer(c(price_kg, price_100kcal, price_g_protein), names_to = "metric", values_to = "relative_price") %>%
+  filter(!is.na(relative_price)) %>%
+  mutate(metric = factor(price_names[metric], levels = price_names))
+```
+
+## 4.4 Private label or national brand, at the same Nutri-Score
+
+```{r private-label, fig.height = 4}
+relative %>%
+  filter(metric == "Per kg") %>%
+  mutate(brand = if_else(private_label, "Private label", "National brand")) %>%
+  group_by(nutriscore, brand) %>%
+  summarise(relative_price = median(relative_price), products = n(), .groups = "drop") %>%
+  ggplot(aes(x = nutriscore, y = relative_price, colour = brand, group = brand)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  geom_text(aes(label = sprintf("%.2f", relative_price)), vjust = -1, size = 3.3, colour = "grey20") +
+  scale_colour_manual(values = c("National brand" = BLUE, "Private label" = ORANGE)) +
+  scale_y_continuous(limits = c(0.5, 1.4)) +
+  labs(title = "Private labels are cheaper at every Nutri-Score",
+       subtitle = "Median price per kg, compared with the category (1 = typical product)",
+       x = "Nutri-Score", y = "Relative price", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+**Reading:** at the same Nutri-Score, private labels are 31% to 37% cheaper. The two lines rise in a similar way: the link between grade and price is also there for private labels.
+
+## 4.5 Products with and without a claim
+
+```{r claims, fig.height = 4, fig.width = 9}
+claim_names <- c(claim_organic = "Organic", claim_high_protein = "High protein",
+                 claim_no_added_sugar = "No added sugar", claim_light = "Light")
+
+claims <- relative %>%
+  pivot_longer(starts_with("claim_"), names_to = "claim", values_to = "has_claim") %>%
+  mutate(claim = claim_names[claim]) %>%
+  group_by(metric, claim, has_claim) %>%
+  summarise(median_price = median(relative_price), products = n(), .groups = "drop") %>%
+  pivot_wider(names_from = has_claim, values_from = c(median_price, products)) %>%
+  mutate(difference_pct = 100 * (median_price_TRUE / median_price_FALSE - 1))
+
+ggplot(claims, aes(x = difference_pct, y = claim)) +
+  geom_col(fill = BLUE, width = 0.6) +
+  geom_vline(xintercept = 0, colour = "grey40") +
+  geom_text(aes(label = sprintf("%+.0f%%", difference_pct),
+                hjust = if_else(difference_pct >= 0, -0.15, 1.15)), size = 3.3) +
+  facet_wrap(~ metric) +
+  scale_x_continuous(expand = expansion(mult = 0.25)) +
+  labs(title = "Price difference between products with and without a claim",
+       subtitle = "Each price is first compared with the category", x = "Difference (%)", y = NULL)
+```
+
+```{r claims-table}
+claims %>%
+  select(metric, claim, products_with = products_TRUE, products_without = products_FALSE, difference_pct) %>%
+  mutate(difference_pct = round(difference_pct, 1))
+```
+
+**Reading:** only organic has a clear extra price, 34% to 40% with all three measures. For the other claims the sign changes with the price used. The groups per g of protein are small, so those values are uncertain.
+
+## 4.6 Do the three prices say the same thing?
+
+We use the correlation of the **ranks** (Spearman), because a few extreme prices would distort the usual one. 1 means that the two prices put the products in the same order, 0 means no link.
+
+```{r correlations}
+products %>%
+  select(price_kg, price_100kcal, price_g_protein) %>%
+  cor(use = "pairwise.complete.obs", method = "spearman") %>%
+  round(2)
+```
+
+**Reading:** the three prices are linked, but far from identical (0.47 to 0.63). A product that is cheap per kg is not always cheap per calorie, so the choice of the price matters.
+
+# 5. The key chart: does the answer change with the price?
+
+## 5.1 Same products, three prices
+
+Only the products that have **all three prices** are used, so the three panels compare exactly the same products. They belong to the 11 protein-rich categories.
+
+```{r key-chart, fig.height = 4, fig.width = 9}
+same_products <- products %>%
+  filter(!is.na(price_kg), !is.na(price_100kcal), !is.na(price_g_protein),
+         nutriscore %in% c("A", "E"))
+
+same_products %>% count(nutriscore)
+
+same_products %>%
+  pivot_longer(c(price_kg, price_100kcal, price_g_protein), names_to = "metric", values_to = "price") %>%
+  mutate(metric = factor(price_names[metric], levels = price_names)) %>%
+  group_by(metric, nutriscore) %>%
+  summarise(price = median(price), .groups = "drop") %>%
+  ggplot(aes(x = nutriscore, y = price)) +
+  geom_col(fill = BLUE, width = 0.6) +
+  geom_text(aes(label = paste0(signif(price, 3), " €")), vjust = -0.5, size = 3.8) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Nutri-Score A is cheaper per kg, but more expensive per calorie",
+       subtitle = "Median price of the same products, three ways of measuring it",
+       x = "Nutri-Score", y = "Median price (€)")
+```
+
+## 5.2 The same question inside each category
+
+The chart above can be misleading: A and E are not the same foods (for example plain fish and cured meat). Here each price is compared with the category, and all products are used.
+
+```{r key-chart-relative, fig.height = 4, fig.width = 9}
+relative %>%
+  group_by(metric, nutriscore) %>%
+  summarise(relative_price = median(relative_price), .groups = "drop") %>%
+  ggplot(aes(x = nutriscore, y = relative_price, group = 1)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_line(colour = BLUE, linewidth = 0.9) +
+  geom_point(colour = BLUE, size = 3) +
+  geom_text(aes(label = sprintf("%.2f", relative_price)), vjust = -1.1, size = 3.3) +
+  facet_wrap(~ metric) +
+  scale_y_continuous(limits = c(0.75, 1.25)) +
+  labs(title = "Inside each category the answer also depends on the price",
+       subtitle = "Median price compared with the category (1 = typical product)",
+       x = "Nutri-Score", y = "Relative price")
+```
+
+```{r key-chart-nova, fig.height = 4, fig.width = 9}
+relative %>%
+  group_by(metric, nova) %>%
+  summarise(relative_price = median(relative_price), .groups = "drop") %>%
+  ggplot(aes(x = nova, y = relative_price, group = 1)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_line(colour = BLUE, linewidth = 0.9) +
+  geom_point(colour = BLUE, size = 3) +
+  geom_text(aes(label = sprintf("%.2f", relative_price)), vjust = -1.1, size = 3.3) +
+  facet_wrap(~ metric) +
+  scale_y_continuous(limits = c(0.75, 1.4)) +
+  labs(title = "The same comparison by NOVA group",
+       subtitle = "Median price compared with the category (1 = typical product)",
+       x = "NOVA group", y = "Relative price")
+```
+
+**Reading, the main result so far:** the ranking flips.
+
+- **Per kg** and **per g of protein**, products with a better Nutri-Score are cheaper.
+- **Per 100 kcal**, they are more expensive.
+- It is true for the same products (5.1) and also inside the categories (5.2).
+
+**Be careful with the calories:** part of this result is automatic. The Nutri-Score gives bad points for energy, so products with a good grade have fewer calories, and dividing by fewer calories gives a higher price. It must be said in the report.
+
+For NOVA the picture is less clear: NOVA 4 is slightly cheaper than the typical product per kg and per 100 kcal, and NOVA 3 is the most expensive per 100 kcal.
+
+# 6. Is our sample representative?
+
+## 6.1 Shops
+
+We compare our rows with the market shares published by [Worldpanel](https://worldpanelbynumerator.com/insights/referenseigne-flash-p10-2026) (7 September to 4 October 2026, share of household spending). Only the retailers with a published share are shown.
+
+```{r market-shares, fig.height = 3.5}
+market <- tibble(
+  chain  = c("E.Leclerc", "Intermarché", "Système U", "Lidl"),
+  market = c(24.3, 18.2, 13.4, 7.7)
+)
+
+shares <- analysis %>%
+  count(chain) %>%
+  mutate(sample = 100 * n / sum(n)) %>%
+  inner_join(market, by = "chain") %>%
+  select(chain, `Our sample` = sample, `French market` = market) %>%
+  pivot_longer(-chain, names_to = "source", values_to = "pct")
+
+ggplot(shares, aes(x = pct, y = reorder(chain, pct), fill = source)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.68) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")), position = position_dodge(width = 0.75),
+            hjust = -0.15, size = 3.3) +
+  scale_fill_manual(values = c("Our sample" = BLUE, "French market" = "grey65")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Hard discount is almost absent from our sample", x = "Share (%)", y = NULL, fill = NULL) +
+  theme(legend.position = "top")
+```
+
+## 6.2 Cities and shops
+
+```{r cities}
+analysis %>%
+  count(city, sort = TRUE) %>%
+  mutate(pct = round(100 * n / sum(n), 1), cumulative_pct = cumsum(pct)) %>%
+  head(10)
+
+# Share of the ten most recorded shops
+analysis %>%
+  count(location_id, sort = TRUE) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  head(10) %>%
+  summarise(top_10_shops_pct = round(sum(pct), 1))
+```
+
+**Reading, to report in the limits:**
+
+- **Hard discount is under-represented:** Lidl is 0.8% of our rows and 7.7% of the market. Intermarché and Système U are also below their market share.
+- **Few cities:** five cities give more than half of the rows, and ten shops give more than a third. The data depend on where the volunteers live.
+- **Private labels** are 30% of our rows, against 35.5% of the value of supermarket sales ([FCD, March 2026](https://www.fcd.fr/media/filer_public/86/e8/86e8516c-998a-4863-8872-c16367d232c9/fcd_-_conjoncture_dans_le_commerce_-_mars_2026_-_version_longue_-vf_-_publique.pdf), NielsenIQ data).
+- **Fresh products without a barcode** (loose fruit and vegetables, meat from the counter) are missing.
+
+The comparison is approximate: we count recorded prices, the market shares measure spending, and our data go back to 2024.
+
+# 7. First look at the hypotheses
+
+These are descriptions, not tests: shop, month and the other variables are not controlled yet. The models of Phase 3 will do it.
+
+| | Hypothesis | What we see so far |
+|---|---|---|
+| H1 | Per kg, a better Nutri-Score is not systematically more expensive | In line: A is even slightly cheaper, and the sign varies by category |
+| H2 | Per 100 kcal, healthier and less processed products are more expensive | In line for the Nutri-Score, weak for NOVA 1 |
+| H3 | NOVA 4 is the cheapest per calorie within a category | Partly: cheaper than NOVA 1 and 3, not than NOVA 2 |
+| H4 | Private labels weaken the link between health and price | Not visible: the two lines are similar |
+| H5 | Claims carry an extra price | Clear only for organic |
