@@ -40,7 +40,7 @@ renv::restore()
 
 ## 3. Get the data
 
-The data are not on GitHub. Copy them into `data/processed/`:
+The data are not on GitHub. You find them in Google Drive. Copy them into `data/processed/`:
 
 | File                     | What it is                              |
 |--------------------------|-----------------------------------------|
