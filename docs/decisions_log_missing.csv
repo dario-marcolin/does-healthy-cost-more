@@ -1,0 +1,8 @@
+"step","rule","rows_before","rows_after","rows_removed","possible_bias"
+"1","Drop products listed in the sister databases for cosmetics, pet food and other goods",158354,155925,2429,"None expected: outside the scope of the study."
+"2","Drop products where the Nutri-Score does not apply (alcohol, baby food, spices...)",155925,147329,8596,"None for our question, but the results do not cover these products."
+"3","Compute missing Nutri-Scores with the 2023 formula, in the 31 categories where it finds at least 90% of the known grades. Products: 147; rows: 300; rows still missing: 16949",147329,147329,0,"Low: few rows, and all flagged in nutriscore_source."
+"4","Drop rows without a quantity (no price per kg)",147329,133099,14230,"Moderate: see the comparison in section 6."
+"5","Drop rows without a Nutri-Score",133099,122783,10316,"Moderate: see the comparison in section 6."
+"6","Drop rows without a NOVA group",122783,114956,7827,"Moderate: see the comparison in section 6."
+"7","Drop rows without a category or a brand",114956,114691,265,"Low: few rows."
